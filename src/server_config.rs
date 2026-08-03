@@ -6,7 +6,7 @@ use ring::rand::SystemRandom;
 use std::net::SocketAddr;
 
 type SetupConnKeylogFunc = fn(&mut Connection);
-type AcceptFunc<TAppData> = Box<dyn Fn(&Connection) -> TAppData>;
+type AcceptFunc<TAppData> = Box<dyn Fn(&Connection) -> TAppData + Send>;
 /// Generate a retry token.
 /// This token should use cryptographic authentication on production systems.
 type MintTokenFunc = fn(&Header, &SocketAddr) -> Vec<u8>;
@@ -63,7 +63,7 @@ impl <T> ServerConfig<T> {
         self.packet_queue.clear();
     }
 
-    pub fn new<F: Fn(&Connection) -> T + 'static>(accept_func: F) -> Self {
+    pub fn new<F: Fn(&Connection) -> T + Send + 'static>(accept_func: F) -> Self {
         Self {
             retry: None,
             out: [0; MAX_UDP_PAYLOAD],
