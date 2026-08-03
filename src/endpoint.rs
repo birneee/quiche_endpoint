@@ -20,7 +20,7 @@ pub enum RecvResult {
 }
 
 pub struct Endpoint<TConnAppData = (), TAppData = ()> {
-    config: EndpointConfig,
+    config: EndpointConfig<TAppData>,
     server: Option<server_config::ServerConfig<TConnAppData>>,
     conn_ids: ClientIdMap,
     conns: ConnMap<TConnAppData>,
@@ -37,7 +37,7 @@ pub struct Endpoint<TConnAppData = (), TAppData = ()> {
 /// to use the QUIC library.
 /// > Inspired by tquic.
 impl<TConnAppData, TAppData> Endpoint<TConnAppData, TAppData> {
-    pub fn new(server: Option<server_config::ServerConfig<TConnAppData>>, config: EndpointConfig, app_data: TAppData) -> Self {
+    pub fn new(server: Option<server_config::ServerConfig<TConnAppData>>, config: EndpointConfig<TAppData>, app_data: TAppData) -> Self {
         Self {
             config,
             server,
@@ -89,7 +89,7 @@ impl<TConnAppData, TAppData> Endpoint<TConnAppData, TAppData> {
 
         // Only bother with qlog if the user specified it.
         #[cfg(feature = "qlog")]
-        (self.config.setup_qlog)(&mut conn, "client", &scid);
+        (self.config.setup_qlog)(&mut conn, "client", &scid, &self.app_data);
 
         if let Some(session_file) = session_file && let Ok(session) = std::fs::read(session_file) {
             conn.set_session(&session).ok();
@@ -220,7 +220,7 @@ impl<TConnAppData, TAppData> Endpoint<TConnAppData, TAppData> {
 
                 // Only bother with qlog if the user specified it.
                 #[cfg(feature = "qlog")]
-                (self.config.setup_qlog)(&mut conn, "server", &scid);
+                (self.config.setup_qlog)(&mut conn, "server", &scid, &self.app_data);
 
                 let app_data = (server.on_accept)(&conn);
 

@@ -6,7 +6,7 @@ use ring::rand::SystemRandom;
 use std::net::SocketAddr;
 
 type SetupConnKeylogFunc = fn(&mut Connection);
-type AcceptFunc<TAppData> = fn(&Connection) -> TAppData;
+type AcceptFunc<TAppData> = Box<dyn Fn(&Connection) -> TAppData>;
 /// Generate a retry token.
 /// This token should use cryptographic authentication on production systems.
 type MintTokenFunc = fn(&Header, &SocketAddr) -> Vec<u8>;
@@ -49,7 +49,7 @@ impl<TAppData> Default for ServerConfig<TAppData> where TAppData: Default {
             retry: None,
             out: [0; MAX_UDP_PAYLOAD],
             setup_conn_keylog: None,
-            on_accept: |_| { TAppData::default() },
+            on_accept: Box::new(|_| TAppData::default()),
             client_config: quiche::Config::new(PROTOCOL_VERSION).unwrap(),
             conn_id_seed: hmac::Key::generate(hmac::HMAC_SHA256, &SystemRandom::new()).unwrap(),
             packet_queue: PacketQueue::new(),
@@ -63,12 +63,12 @@ impl <T> ServerConfig<T> {
         self.packet_queue.clear();
     }
 
-    pub fn new(accept_func: AcceptFunc<T>) -> Self {
+    pub fn new<F: Fn(&Connection) -> T + 'static>(accept_func: F) -> Self {
         Self {
             retry: None,
             out: [0; MAX_UDP_PAYLOAD],
             setup_conn_keylog: None,
-            on_accept: accept_func,
+            on_accept: Box::new(accept_func),
             client_config: quiche::Config::new(PROTOCOL_VERSION).unwrap(),
             conn_id_seed: hmac::Key::generate(hmac::HMAC_SHA256, &SystemRandom::new()).unwrap(),
             packet_queue: PacketQueue::new(),
