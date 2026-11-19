@@ -27,14 +27,14 @@ pub use error::Result;
 /// reexport dependency
 pub use server_config::ServerConfig;
 
-pub use crate::conn::Conn;
+pub use crate::conn::{Conn, PendingProbe};
 use log::{error, info};
 use quiche::{Connection, ConnectionId};
 use ring::rand::SecureRandom;
 use rustc_hash::FxHashMap;
 use slab::Slab;
 use std::mem::MaybeUninit;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub const MAX_UDP_PAYLOAD: usize = 65507;
 pub const INSTANT_ZERO: Instant = unsafe { MaybeUninit::zeroed().assume_init() };
@@ -51,10 +51,26 @@ pub type ConnMap<TConnAppData> = Slab<Conn<TConnAppData>>;
 
 pub type ClientIdMap = FxHashMap<ConnectionId<'static>, ClientId>;
 
+/// Number of PATH_CHALLENGEs sent for a path before giving up.
+pub const MAX_PATH_PROBE_ATTEMPTS: u32 = 5;
+
+/// Lower bound for the time between two PATH_CHALLENGEs of a path.
+pub(crate) const MIN_PROBE_RETRY_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Time to wait for a PATH_RESPONSE before sending another PATH_CHALLENGE.
+/// The probed path has no RTT sample yet, so this uses the smallest RTT of all
+/// paths.
+fn probe_retry_interval(conn: &Connection) -> Duration {
+    let rtt = conn.path_stats().map(|p| p.rtt).min().unwrap_or_default();
+    (rtt * 2).max(MIN_PROBE_RETRY_INTERVAL)
+}
+
 /// Handle path events.
 /// return true if migrated.
 fn handle_path_events(
     conn: &mut Connection,
+    pending_probes: &mut Vec<PendingProbe>,
+    now: Instant,
 ) -> bool {
     let mut migrated = false;
     while let Some(qe) = conn.path_event_next() {
@@ -75,6 +91,13 @@ fn handle_path_events(
                     .probe_path(local_addr, peer_addr)
                     .map_err(|e| error!("cannot probe: {}", e))
                     .ok();
+                pending_probes.retain(|p| !p.is_for(local_addr, peer_addr));
+                pending_probes.push(PendingProbe {
+                    local_addr,
+                    peer_addr,
+                    attempts: 1,
+                    next_attempt: now + probe_retry_interval(conn),
+                });
             }
 
             quiche::PathEvent::Validated(local_addr, peer_addr) => {
@@ -84,6 +107,7 @@ fn handle_path_events(
                     local_addr,
                     peer_addr,
                 );
+                pending_probes.retain(|p| !p.is_for(local_addr, peer_addr));
                 //TODO check if this is a good default
                 if !conn.is_server() {
                     conn.migrate(local_addr, peer_addr).unwrap();
@@ -98,9 +122,21 @@ fn handle_path_events(
                     local_addr,
                     peer_addr,
                 );
+                // quiche gave up, retry right away while attempts remain
+                if let Some(i) = pending_probes
+                    .iter()
+                    .position(|p| p.is_for(local_addr, peer_addr))
+                {
+                    if pending_probes[i].attempts >= MAX_PATH_PROBE_ATTEMPTS {
+                        pending_probes.swap_remove(i);
+                    } else {
+                        pending_probes[i].next_attempt = now;
+                    }
+                }
             }
 
             quiche::PathEvent::Closed(local_addr, peer_addr) => {
+                pending_probes.retain(|p| !p.is_for(local_addr, peer_addr));
                 info!(
                     "{} Path ({}, {}) is now closed and unusable",
                     conn.trace_id(),

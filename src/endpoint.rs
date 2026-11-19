@@ -1,8 +1,8 @@
 use crate::endpoint_config::EndpointConfig;
 use crate::error::Error;
 use crate::error::Error::{InvalidHeader, QuicheRecvFailed};
-use crate::{generate_cid_and_reset_token, handle_path_events, server_config, ClientId, ClientIdMap, Conn, ConnMap, Result, INSTANT_ZERO, MAX_UDP_PAYLOAD};
-use log::{debug, error, trace, warn};
+use crate::{generate_cid_and_reset_token, handle_path_events, probe_retry_interval, server_config, ClientId, ClientIdMap, Conn, ConnMap, Result, INSTANT_ZERO, MAX_PATH_PROBE_ATTEMPTS, MAX_UDP_PAYLOAD};
+use log::{debug, error, info, trace, warn};
 use crate::quiche::{self, ConnectionId, Header, RecvInfo, SendInfo};
 use ring::rand::{SecureRandom, SystemRandom};
 use smallvec::SmallVec;
@@ -109,6 +109,7 @@ impl<TConnAppData, TAppData> Endpoint<TConnAppData, TAppData> {
             max_send_burst: MAX_UDP_PAYLOAD,
             setup_early_data: false,
             setup_established: false,
+            pending_probes: Vec::new(),
         });
 
         self.conn_ids.insert(scid.into_owned(), client_id);
@@ -238,6 +239,7 @@ impl<TConnAppData, TAppData> Endpoint<TConnAppData, TAppData> {
                     max_send_burst: MAX_UDP_PAYLOAD,
                     setup_early_data: false,
                     setup_established: false,
+                    pending_probes: Vec::new(),
                 });
                 self.continue_write = true;
                 self.conn_ids.insert(scid.clone().into_owned(), client_id);
@@ -269,6 +271,8 @@ impl<TConnAppData, TAppData> Endpoint<TConnAppData, TAppData> {
         // Handle path events.
         let migrated = handle_path_events(
             &mut conn.conn,
+            &mut conn.pending_probes,
+            Instant::now(),
         );
 
         // Provides as many CIDs as possible.
@@ -513,8 +517,23 @@ impl<TConnAppData, TAppData> Endpoint<TConnAppData, TAppData> {
     ///
     /// Once the given duration has elapsed, the `on_timeout()` method should
     /// be called. A timeout of `None` means that the timer should be disarmed.
+    ///
+    /// Includes the deadlines of pending path probes.
     pub fn timeout(&self) -> Option<Duration> {
-        self.conns.iter().filter_map(|(_, c)| c.conn.timeout()).min()
+        self.timeout_at(Instant::now())
+    }
+
+    pub(crate) fn timeout_at(&self, now: Instant) -> Option<Duration> {
+        let probe_deadlines = self
+            .conns
+            .iter()
+            .flat_map(|(_, c)| c.pending_probes.iter())
+            .map(|p| p.next_attempt.saturating_duration_since(now));
+        self.conns
+            .iter()
+            .filter_map(|(_, c)| c.conn.timeout())
+            .chain(probe_deadlines)
+            .min()
     }
 
     /// Processes a timeout event.
@@ -525,7 +544,55 @@ impl<TConnAppData, TAppData> Endpoint<TConnAppData, TAppData> {
         self.conns.iter_mut().for_each(|(_, c)| {
             c.conn.on_timeout()
         });
+        self.retry_path_probes(Instant::now());
         self.continue_write = true;
+    }
+
+    /// Sends a new PATH_CHALLENGE on probed paths that did not validate in
+    /// time. quiche does not do this if the PATH_RESPONSE is lost while the
+    /// packet carrying the PATH_CHALLENGE is acknowledged.
+    pub(crate) fn retry_path_probes(&mut self, now: Instant) {
+        for (_, c) in self.conns.iter_mut() {
+            if c.pending_probes.is_empty() {
+                continue;
+            }
+            let retry_in = probe_retry_interval(&c.conn);
+            let trace_id = c.conn.trace_id().to_string();
+            // backwards, so that swap_remove does not skip an entry
+            for i in (0..c.pending_probes.len()).rev() {
+                let probe = &c.pending_probes[i];
+                if probe.next_attempt > now {
+                    continue;
+                }
+                if probe.attempts >= MAX_PATH_PROBE_ATTEMPTS {
+                    info!(
+                        "{} Path ({}, {}) gave up after {} probe attempts",
+                        trace_id, probe.local_addr, probe.peer_addr, probe.attempts,
+                    );
+                    c.pending_probes.swap_remove(i);
+                    continue;
+                }
+                let (local_addr, peer_addr) = (probe.local_addr, probe.peer_addr);
+                match c.conn.probe_path(local_addr, peer_addr) {
+                    Ok(_) => {
+                        let probe = &mut c.pending_probes[i];
+                        probe.attempts += 1;
+                        probe.next_attempt = now + retry_in;
+                        info!(
+                            "{} Path ({}, {}) still unvalidated, re-probing (attempt {})",
+                            trace_id, local_addr, peer_addr, probe.attempts,
+                        );
+                    }
+                    Err(e) => {
+                        info!(
+                            "{} Path ({}, {}) cannot be re-probed: {}",
+                            trace_id, local_addr, peer_addr, e,
+                        );
+                        c.pending_probes.swap_remove(i);
+                    }
+                }
+            }
+        }
     }
 
     /// Returns true if `send_packets_out()` might still return packets.

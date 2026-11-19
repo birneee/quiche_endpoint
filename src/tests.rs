@@ -3,6 +3,48 @@ mod tests {
     use crate::quiche::{Header, SendInfo, Type};
     use crate::endpoint::RecvResult;
     use crate::test_utils::{to_recv_info, Pipe};
+    use crate::{ClientId, PendingProbe, ServerConfig, MAX_PATH_PROBE_ATTEMPTS, MIN_PROBE_RETRY_INTERVAL};
+    use std::net::SocketAddr;
+    use std::time::Duration;
+
+    const NEW_CLIENT_ADDR: &str = "127.0.0.1:8001";
+
+    /// Delivers one client packet to the server from another source address,
+    /// like a NAT rebinding does.
+    fn migrate_client_to(p: &mut Pipe, cid: ClientId, new_from: SocketAddr) -> Vec<RecvResult> {
+        p.client.stream_send(cid, 0, b"x", false).unwrap();
+        let mut buf = [0u8; 1 << 16];
+        let mut pkt = None;
+        p.client.send_all(&mut buf, |b, i, s| {
+            if pkt.is_none() {
+                pkt = Some((b.to_vec(), *i, s));
+            }
+            Ok(())
+        });
+        let (mut data, send_info, segment_size) = pkt.expect("client produced no packet");
+        let mut info = to_recv_info(send_info);
+        info.from = new_from;
+        p.server
+            .recv_pkts(data.as_mut_slice(), segment_size, info)
+            .into_iter()
+            .map(|r| r.unwrap())
+            .collect()
+    }
+
+    /// A connected pipe, whose server has seen the client on `NEW_CLIENT_ADDR`.
+    fn pipe_with_migrated_client(config_server: Option<fn(&mut ServerConfig)>) -> (Pipe, ClientId, Vec<RecvResult>) {
+        let _ = env_logger::try_init();
+        let mut p = Pipe::with(config_server);
+        let cid = p.connect();
+        p.handshake_all().unwrap();
+        p.advance();
+        let results = migrate_client_to(&mut p, cid, NEW_CLIENT_ADDR.parse().unwrap());
+        (p, cid, results)
+    }
+
+    fn pending_probes(p: &Pipe, cid: ClientId) -> &[PendingProbe] {
+        &p.server.conn(cid).unwrap().pending_probes
+    }
 
     #[test]
     fn version_negotiation() {
@@ -86,6 +128,88 @@ mod tests {
         assert_eq!(p.client.num_conns(), 1);
         p.client.collect_garbage(None);
         assert_eq!(p.client.num_conns(), 0);
+    }
+
+    /// Exchanges packets like `Pipe::advance`, with the client behind a NAT
+    /// that rebound to `new_from`.
+    fn advance_translated(p: &mut Pipe, new_from: SocketAddr, client_local: SocketAddr) {
+        let mut buf = [0u8; 1 << 16];
+        for _ in 0..8 {
+            let mut pkts: Vec<(Vec<u8>, SendInfo, usize)> = Vec::new();
+            p.server.send_all(&mut buf, |b, i, s| {
+                pkts.push((b.to_vec(), *i, s));
+                Ok(())
+            });
+            for (mut data, si, seg) in pkts {
+                let mut info = to_recv_info(si);
+                if info.to == new_from {
+                    info.to = client_local;
+                }
+                for r in p.client.recv_pkts(data.as_mut_slice(), seg, info) {
+                    r.unwrap();
+                }
+            }
+            let mut pkts: Vec<(Vec<u8>, SendInfo, usize)> = Vec::new();
+            p.client.send_all(&mut buf, |b, i, s| {
+                pkts.push((b.to_vec(), *i, s));
+                Ok(())
+            });
+            if pkts.is_empty() {
+                break;
+            }
+            for (mut data, si, seg) in pkts {
+                let mut info = to_recv_info(si);
+                info.from = new_from;
+                for r in p.server.recv_pkts(data.as_mut_slice(), seg, info) {
+                    r.unwrap();
+                }
+            }
+        }
+    }
+
+    /// Nothing is delivered to the client, so no PATH_RESPONSE arrives.
+    #[test]
+    fn path_probe_is_retried_until_given_up() {
+        let (mut p, cid, _) = pipe_with_migrated_client(None);
+
+        let probes = pending_probes(&p, cid);
+        assert_eq!(probes.len(), 1);
+        assert_eq!(probes[0].attempts, 1);
+        assert_eq!(probes[0].peer_addr, NEW_CLIENT_ADDR.parse().unwrap());
+
+        for attempts in 2..=MAX_PATH_PROBE_ATTEMPTS {
+            let deadline = pending_probes(&p, cid)[0].next_attempt;
+
+            p.server.retry_path_probes(deadline - Duration::from_nanos(1));
+            assert_eq!(pending_probes(&p, cid)[0].attempts, attempts - 1);
+
+            p.server.retry_path_probes(deadline);
+            assert_eq!(pending_probes(&p, cid)[0].attempts, attempts);
+        }
+
+        let deadline = pending_probes(&p, cid)[0].next_attempt;
+        p.server.retry_path_probes(deadline);
+        assert!(pending_probes(&p, cid).is_empty());
+    }
+
+    #[test]
+    fn timeout_includes_path_probe_deadline() {
+        let (p, cid, _) = pipe_with_migrated_client(None);
+
+        let deadline = pending_probes(&p, cid)[0].next_attempt;
+        let before_deadline = deadline - MIN_PROBE_RETRY_INTERVAL / 2;
+
+        assert!(p.server.timeout_at(before_deadline).unwrap() <= deadline - before_deadline);
+        assert_eq!(p.server.timeout_at(deadline), Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn path_probe_is_cleared_once_validated() {
+        let (mut p, cid, _) = pipe_with_migrated_client(None);
+        assert_eq!(pending_probes(&p, cid).len(), 1);
+
+        advance_translated(&mut p, NEW_CLIENT_ADDR.parse().unwrap(), "127.0.0.1:8000".parse().unwrap());
+        assert!(pending_probes(&p, cid).is_empty());
     }
 
     /// After the socket blocked, `send_all` resumes at the connection that
