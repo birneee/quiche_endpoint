@@ -17,6 +17,8 @@ pub enum RecvResult {
     NewConnection(ClientId),
     /// true if migrated
     ForConnection(ClientId, bool),
+    /// dropped, from a new 4-tuple, see `ServerConfig::drop_new_paths`
+    DroppedNewPath(ClientId),
 }
 
 pub struct Endpoint<TConnAppData = (), TAppData = ()> {
@@ -261,6 +263,15 @@ impl<TConnAppData, TAppData> Endpoint<TConnAppData, TAppData> {
                 return Err(Error::UnknownConnID);
             }
         };
+
+        if !new_connection
+            && conn.conn.is_server()
+            && self.server.as_ref().is_some_and(|s| s.drop_new_paths)
+            && !conn.conn.paths_iter(info.to).any(|peer| peer == info.from)
+        {
+            trace!("{}: dropped packet from new path {}", info.to, info.from);
+            return Ok(RecvResult::DroppedNewPath(cid));
+        }
 
         // Process potentially coalesced packets.
         let read = conn.conn.recv(pkt_buf, info).map_err(QuicheRecvFailed)?;

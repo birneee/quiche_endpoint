@@ -27,6 +27,9 @@ pub struct ServerConfig<
     pub on_accept: AcceptFunc<TAppData>,
     pub client_config: quiche::Config,
     pub conn_id_seed: hmac::Key,
+    /// drop packets that arrive for an accepted connection from an unknown
+    /// 4-tuple, which disables migration and NAT rebinding
+    pub drop_new_paths: bool,
     /// packets to send which are not related to a connection
     pub(crate) packet_queue: PacketQueue,
 }
@@ -52,6 +55,7 @@ impl<TAppData> Default for ServerConfig<TAppData> where TAppData: Default {
             on_accept: Box::new(|_| TAppData::default()),
             client_config: quiche::Config::new(PROTOCOL_VERSION).unwrap(),
             conn_id_seed: hmac::Key::generate(hmac::HMAC_SHA256, &SystemRandom::new()).unwrap(),
+            drop_new_paths: false,
             packet_queue: PacketQueue::new(),
         }
     }
@@ -71,6 +75,7 @@ impl <T> ServerConfig<T> {
             on_accept: Box::new(accept_func),
             client_config: quiche::Config::new(PROTOCOL_VERSION).unwrap(),
             conn_id_seed: hmac::Key::generate(hmac::HMAC_SHA256, &SystemRandom::new()).unwrap(),
+            drop_new_paths: false,
             packet_queue: PacketQueue::new(),
         }
     }

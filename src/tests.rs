@@ -212,6 +212,16 @@ mod tests {
         assert!(pending_probes(&p, cid).is_empty());
     }
 
+    #[test]
+    fn drop_new_paths() {
+        let (p, cid, results) = pipe_with_migrated_client(Some(|c| c.drop_new_paths = true));
+
+        assert!(matches!(results[..], [RecvResult::DroppedNewPath(_)]));
+        let conn = &p.server.conn(cid).unwrap().conn;
+        assert_eq!(conn.path_stats().count(), 1, "new path created");
+        assert!(pending_probes(&p, cid).is_empty(), "new path probed");
+    }
+
     /// After the socket blocked, `send_all` resumes at the connection that
     /// blocked. Connections before it must still get served.
     #[test]
