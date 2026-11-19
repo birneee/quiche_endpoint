@@ -88,6 +88,48 @@ mod tests {
         assert_eq!(p.client.num_conns(), 0);
     }
 
+    /// After the socket blocked, `send_all` resumes at the connection that
+    /// blocked. Connections before it must still get served.
+    #[test]
+    fn send_all_serves_connections_before_the_blocked_one() {
+        let _ = env_logger::try_init();
+        let mut p = Pipe::new();
+        let first = p.connect();
+        let second = p.connect();
+        p.handshake_all().unwrap();
+        p.advance();
+        let mut buf = [0u8; 1 << 16];
+
+        // The socket blocks on the second connection.
+        p.client.stream_send(first, 0, b"a", false).unwrap();
+        p.client.stream_send(second, 0, b"a", false).unwrap();
+        let mut sends = 0;
+        p.client.send_all(&mut buf, |_, _, _| {
+            sends += 1;
+            if sends == 2 {
+                return Err(std::io::ErrorKind::WouldBlock.into());
+            }
+            Ok(())
+        });
+        assert_eq!(sends, 2);
+
+        // The second connection has nothing left, the first has new data.
+        p.client.stream_send(first, 0, b"b", false).unwrap();
+        let mut sends = 0;
+        p.client.send_all(&mut buf, |_, _, _| {
+            sends += 1;
+            Ok(())
+        });
+        assert_eq!(sends, 0);
+        assert!(p.client.has_pending_sends());
+
+        p.client.send_all(&mut buf, |_, _, _| {
+            sends += 1;
+            Ok(())
+        });
+        assert_eq!(sends, 1);
+    }
+
     #[test]
     fn pending_sends() {
         let _ = env_logger::try_init();

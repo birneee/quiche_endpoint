@@ -27,6 +27,8 @@ pub struct Endpoint<TConnAppData = (), TAppData = ()> {
     rng: SystemRandom,
     app_data: TAppData,
     continue_write: bool,
+    /// connection `send_all` resumes at, after the socket blocked
+    send_cursor: usize,
 }
 
 /// Endpoint is an entity that can participate in a QUIC connection by
@@ -46,6 +48,7 @@ impl<TConnAppData, TAppData> Endpoint<TConnAppData, TAppData> {
             rng: SystemRandom::new(),
             app_data,
             continue_write: false,
+            send_cursor: 0,
         }
     }
 
@@ -325,8 +328,17 @@ impl<TConnAppData, TAppData> Endpoint<TConnAppData, TAppData> {
         // Generate outgoing QUIC packets for all active connections and send
         // them on the UDP socket, until quiche reports that there are no more
         // packets to be sent.
-        self.continue_write = false;
-        for (_, client)in &mut self.conns {
+        //
+        // Every connection sends at most one burst per call. Only a blocked
+        // socket ends the sweep early, the next call then resumes at the
+        // connection that blocked.
+        let ignore_quantum = self.config.ignore_quantum;
+        let ignore_pacing = self.config.ignore_pacing;
+        let start = self.send_cursor;
+        let mut continue_write = false;
+        let mut resume_from = 0;
+
+        for (key, client) in self.conns.iter_mut().skip_while(|(key, _)| *key < start) {
             // Reduce max_send_burst by 25% if loss is increasing more than 0.1%.
             let loss_rate =
                 client.conn.stats().lost as f64 / client.conn.stats().sent as f64;
@@ -339,7 +351,7 @@ impl<TConnAppData, TAppData> Endpoint<TConnAppData, TAppData> {
             }
 
             let max_datagram_size = client.conn.max_send_udp_payload_size();
-            let quantum = if self.config.ignore_quantum {
+            let quantum = if ignore_quantum {
                 client.max_send_burst
             } else {
                 client.conn.send_quantum().min(client.max_send_burst)
@@ -376,7 +388,7 @@ impl<TConnAppData, TAppData> Endpoint<TConnAppData, TAppData> {
                 let _ = dst_info.get_or_insert(send_info);
 
                 if write < max_datagram_size {
-                    self.continue_write = true;
+                    continue_write = true;
                     break;
                 }
             }
@@ -389,7 +401,7 @@ impl<TConnAppData, TAppData> Endpoint<TConnAppData, TAppData> {
                 &mut out[..total_write],
                 {
                     let i = dst_info.as_mut().unwrap();
-                    if self.config.ignore_pacing {
+                    if ignore_pacing {
                         i.at = INSTANT_ZERO;
                     }
                     i
@@ -398,7 +410,8 @@ impl<TConnAppData, TAppData> Endpoint<TConnAppData, TAppData> {
             ) {
                 if e.kind() == std::io::ErrorKind::WouldBlock {
                     trace!("send() would block");
-                    self.continue_write = true;
+                    continue_write = true;
+                    resume_from = key;
                     break;
                 }
 
@@ -412,10 +425,13 @@ impl<TConnAppData, TAppData> Endpoint<TConnAppData, TAppData> {
 
             if total_write >= max_send_burst {
                 trace!("{} pause writing", client.conn.trace_id(),);
-                self.continue_write = true;
-                break;
+                continue_write = true;
             }
         }
+
+        let skipped_connections = start > 0;
+        self.continue_write = continue_write || skipped_connections;
+        self.send_cursor = resume_from;
     }
 
     fn queue_version_negotiation(&mut self, hdr: &Header, recv_info: &RecvInfo) -> Result<()> {
