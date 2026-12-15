@@ -166,6 +166,12 @@ fn handle_path_events(
                     peer_addr,
                 );
             }
+            quiche::PathEvent::PmtuUpdated { local, peer, pmtu } => {
+                info!("{} PMTU of ({}, {}) is {}", conn.trace_id(), local, peer, pmtu);
+            }
+            event => {
+                info!("{} Unhandled path event {:?}", conn.trace_id(), event);
+            }
         }
     }
     migrated

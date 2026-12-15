@@ -16,7 +16,7 @@ boringssl-boring-crate = ["quiche/boringssl-boring-crate"]
 default = ["qlog", "boringssl-boring-crate"]
 
 [dependencies]
-quiche = { version = "0.29" }
+quiche = { version = "0.30" }
 log = "0.4"
 ring = "0.17"
 slab = "0.4"
