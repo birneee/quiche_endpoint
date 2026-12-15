@@ -31,6 +31,15 @@ pub struct Endpoint<TConnAppData = (), TAppData = ()> {
     continue_write: bool,
     /// connection `send_all` resumes at, after the socket blocked
     send_cursor: usize,
+    /// what the socket didn't take of a burst, sent first by the next `send_all`
+    unsent: Option<Unsent>,
+}
+
+/// A burst, or its end, the socket didn't take.
+struct Unsent {
+    buf: Vec<u8>,
+    send_info: SendInfo,
+    segment_size: usize,
 }
 
 /// Endpoint is an entity that can participate in a QUIC connection by
@@ -51,6 +60,7 @@ impl<TConnAppData, TAppData> Endpoint<TConnAppData, TAppData> {
             app_data,
             continue_write: false,
             send_cursor: 0,
+            unsent: None,
         }
     }
 
@@ -326,17 +336,26 @@ impl<TConnAppData, TAppData> Endpoint<TConnAppData, TAppData> {
 
     /// Generate all outgoing QUIC packets to be sent on the UDP socket.
     /// continue_write is set if write < max_datagram_size or  total_write >= max_send_burst
-    pub fn send_all<F>(&mut self, out: &mut [u8], mut send_to: F) where F: FnMut(&mut [u8], &SendInfo, usize) -> std::io::Result<()> {
+    ///
+    /// `send_to` sends a burst of packets of the given segment size and returns how many bytes the socket took, all
+    /// but the packets after it blocked: the rest is sent first by the next call, as is a burst it blocked on.
+    pub fn send_all<F>(&mut self, out: &mut [u8], mut send_to: F) where F: FnMut(&mut [u8], &SendInfo, usize) -> std::io::Result<usize> {
+        if let Some(Unsent { mut buf, send_info, segment_size }) = self.unsent.take()
+            && !send_burst(&mut send_to, &mut buf, &send_info, segment_size, &mut self.unsent)
+        {
+            self.continue_write = true;
+            return;
+        }
         if let Some(server) = self.server.as_mut() {
             // send queued packets first
             while let Some((mut buf, send_info)) = server.packet_queue.pop_packet() {
                 let len = buf.len();
-                send_to(
-                    buf.as_mut_slice(),
-                    &send_info,
-                    len,
-                ).unwrap();
+                let sent = send_burst(&mut send_to, buf.as_mut_slice(), &send_info, len, &mut self.unsent);
                 server.packet_queue.push_buffer(buf);
+                if !sent {
+                    self.continue_write = true;
+                    return;
+                }
             }
         }
 
@@ -412,25 +431,15 @@ impl<TConnAppData, TAppData> Endpoint<TConnAppData, TAppData> {
                 continue;
             }
 
-            if let Err(e) = send_to(
-                &mut out[..total_write],
-                {
-                    let i = dst_info.as_mut().unwrap();
-                    if ignore_pacing {
-                        i.at = INSTANT_ZERO;
-                    }
-                    i
-                },
-                max_datagram_size
-            ) {
-                if e.kind() == std::io::ErrorKind::WouldBlock {
-                    trace!("send() would block");
-                    continue_write = true;
-                    resume_from = key;
-                    break;
-                }
-
-                panic!("send_to() failed: {e:?}");
+            let send_info = dst_info.as_mut().unwrap();
+            if ignore_pacing {
+                send_info.at = INSTANT_ZERO;
+            }
+            if !send_burst(&mut send_to, &mut out[..total_write], send_info, max_datagram_size, &mut self.unsent) {
+                trace!("send() would block");
+                continue_write = true;
+                resume_from = key;
+                break;
             }
 
             trace!(
@@ -741,4 +750,21 @@ impl<TConnAppData, TAppData> Endpoint<TConnAppData, TAppData> {
         (&mut self.conns, &mut self.app_data)
     }
 
+}
+
+/// Sends `burst`, `false` if the socket blocked: what it didn't take is kept in `unsent`. Another error drops the
+/// burst, its packets are lost to QUIC, which sends their frames again.
+fn send_burst<F>(send_to: &mut F, burst: &mut [u8], send_info: &SendInfo, segment_size: usize, unsent: &mut Option<Unsent>) -> bool
+where F: FnMut(&mut [u8], &SendInfo, usize) -> std::io::Result<usize> {
+    let written = match send_to(burst, send_info, segment_size) {
+        Ok(written) if written == burst.len() => return true,
+        Ok(written) => written,
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => 0,
+        Err(e) => {
+            error!("sending {} bytes to {} failed, dropped: {e}", burst.len(), send_info.to);
+            return true;
+        }
+    };
+    *unsent = Some(Unsent { buf: burst[written..].to_vec(), send_info: *send_info, segment_size });
+    false
 }

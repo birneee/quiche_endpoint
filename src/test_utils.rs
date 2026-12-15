@@ -179,7 +179,7 @@ impl Pipe {
             for r in receiver.recv_pkts(buf, segment_size, to_recv_info(*send_info)) {
                 r.unwrap();
             }
-            Ok(())
+            Ok(buf.len())
         });
         if sent_something {
             Ok(())

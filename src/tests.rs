@@ -19,7 +19,7 @@ mod tests {
             if pkt.is_none() {
                 pkt = Some((b.to_vec(), *i, s));
             }
-            Ok(())
+            Ok(b.len())
         });
         let (mut data, send_info, segment_size) = pkt.expect("client produced no packet");
         let mut info = to_recv_info(send_info);
@@ -65,7 +65,7 @@ mod tests {
                 segment_size: s,
                 send_info: *i,
             });
-           Ok(())
+           Ok(b.len())
         });
         let mut send_res = send_res.unwrap();
         assert_eq!(send_res.data.len(), 1200);
@@ -83,7 +83,7 @@ mod tests {
                 segment_size: s,
                 send_info: *i,
             });
-            Ok(())
+            Ok(b.len())
         });
         let mut send_res = send_res.unwrap();
         let h = Header::from_slice(send_res.data.as_mut_slice(), 20).unwrap();
@@ -138,7 +138,7 @@ mod tests {
             let mut pkts: Vec<(Vec<u8>, SendInfo, usize)> = Vec::new();
             p.server.send_all(&mut buf, |b, i, s| {
                 pkts.push((b.to_vec(), *i, s));
-                Ok(())
+                Ok(b.len())
             });
             for (mut data, si, seg) in pkts {
                 let mut info = to_recv_info(si);
@@ -152,7 +152,7 @@ mod tests {
             let mut pkts: Vec<(Vec<u8>, SendInfo, usize)> = Vec::new();
             p.client.send_all(&mut buf, |b, i, s| {
                 pkts.push((b.to_vec(), *i, s));
-                Ok(())
+                Ok(b.len())
             });
             if pkts.is_empty() {
                 break;
@@ -222,8 +222,9 @@ mod tests {
         assert!(pending_probes(&p, cid).is_empty(), "new path probed");
     }
 
-    /// After the socket blocked, `send_all` resumes at the connection that
-    /// blocked. Connections before it must still get served.
+    /// After the socket blocked, `send_all` first sends the burst it blocked on,
+    /// then resumes at the connection that blocked. Connections before it must
+    /// still get served.
     #[test]
     fn send_all_serves_connections_before_the_blocked_one() {
         let _ = env_logger::try_init();
@@ -238,30 +239,75 @@ mod tests {
         p.client.stream_send(first, 0, b"a", false).unwrap();
         p.client.stream_send(second, 0, b"a", false).unwrap();
         let mut sends = 0;
-        p.client.send_all(&mut buf, |_, _, _| {
+        p.client.send_all(&mut buf, |b, _, _| {
             sends += 1;
             if sends == 2 {
                 return Err(std::io::ErrorKind::WouldBlock.into());
             }
-            Ok(())
+            Ok(b.len())
         });
         assert_eq!(sends, 2);
 
-        // The second connection has nothing left, the first has new data.
+        // The blocked burst goes first, then the second connection has nothing
+        // left, the first has new data.
         p.client.stream_send(first, 0, b"b", false).unwrap();
         let mut sends = 0;
-        p.client.send_all(&mut buf, |_, _, _| {
+        p.client.send_all(&mut buf, |b, _, _| {
             sends += 1;
-            Ok(())
-        });
-        assert_eq!(sends, 0);
-        assert!(p.client.has_pending_sends());
-
-        p.client.send_all(&mut buf, |_, _, _| {
-            sends += 1;
-            Ok(())
+            Ok(b.len())
         });
         assert_eq!(sends, 1);
+        assert!(p.client.has_pending_sends());
+
+        p.client.send_all(&mut buf, |b, _, _| {
+            sends += 1;
+            Ok(b.len())
+        });
+        assert_eq!(sends, 2);
+    }
+
+    /// The packets of a burst after the socket blocked are sent first by the next call, as they were.
+    #[test]
+    fn the_rest_of_a_burst_the_socket_blocked_on_is_sent_next() {
+        let mut p = Pipe::new();
+        let cid = p.connect();
+        p.handshake_all().unwrap();
+        p.advance();
+        let mut buf = [0u8; 1 << 16];
+        p.client.stream_send(cid, 0, &[1; 5000], false).unwrap();
+        let mut burst = Vec::new();
+        p.client.send_all(&mut buf, |b, _, segment_size| {
+            burst = b.to_vec();
+            Ok(segment_size)
+        });
+        assert!(burst.len() > 1500, "a burst of several packets");
+        assert!(p.client.has_pending_sends());
+
+        let mut sent = Vec::new();
+        p.client.send_all(&mut buf, |b, _, _| {
+            sent.push(b.to_vec());
+            Ok(b.len())
+        });
+        let segment_size = burst.len() - sent[0].len();
+        assert_eq!(sent[0], burst[segment_size..]);
+    }
+
+    /// Another error than a blocked socket drops the burst, QUIC sends its frames again once they are lost.
+    #[test]
+    fn a_send_error_drops_the_burst() {
+        let mut p = Pipe::new();
+        let cid = p.connect();
+        p.handshake_all().unwrap();
+        p.advance();
+        let mut buf = [0u8; 1 << 16];
+        p.client.stream_send(cid, 0, b"a", false).unwrap();
+        p.client.send_all(&mut buf, |_, _, _| Err(std::io::ErrorKind::ConnectionRefused.into()));
+        let mut sends = 0;
+        p.client.send_all(&mut buf, |b, _, _| {
+            sends += 1;
+            Ok(b.len())
+        });
+        assert_eq!(sends, 0);
     }
 
     #[test]
@@ -276,7 +322,7 @@ mod tests {
         assert!(!p.client.has_pending_sends());
         p.client.stream_send(0, 0, b"hello", false).unwrap();
         let mut buf = [0u8; 1<<16];
-        p.client.send_all(&mut buf, |_,_,_|{ Ok(())} ); // this sets pending_sends because next package is shorter than max datagram size
+        p.client.send_all(&mut buf, |b, _, _| Ok(b.len())); // this sets pending_sends because next package is shorter than max datagram size
         assert!(p.client.has_pending_sends());
         p.advance();
         assert!(!p.client.has_pending_sends());
